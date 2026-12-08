@@ -236,21 +236,25 @@ class EavProductOverrideSourceTest extends TestCase
         self::assertTrue($result->isEmpty());
     }
 
-    public function testGetOverridesLogsWarningAndReturnsEmptyWhenStoreCountExceedsMax(): void
+    public function testGetOverridesLogsDebugAndReturnsEmptyWhenStoreCountExceedsMax(): void
     {
         $stores = [
             $this->createStore(1, 's1', 'Store 1', 1),
             $this->createStore(2, 's2', 'Store 2', 1),
-            $this->createStore(3, 's3', 'Store 3', 1),
         ];
         $this->storeManager->method('getStores')->willReturn($stores);
 
         $scopeConfig = $this->createMock(ScopeConfigInterface::class);
         $scopeConfig->method('getValue')
             ->with(EavProductOverrideSource::XML_PATH_MAX_STORES)
-            ->willReturn(2);
+            ->willReturn(1);
 
-        $this->logger->expects(self::once())->method('warning');
+        $this->logger->expects(self::never())->method('warning');
+        $this->logger->expects(self::exactly(2))->method('debug')->with(
+            'AvS_ScopeHint: skipping product EAV override detection — store count (2) exceeds '
+            . 'dev/debug/scopehint_max_stores (1).'
+        );
+        $this->productRepository->expects(self::never())->method('getById');
 
         $source = new EavProductOverrideSource(
             $this->productRepository,
@@ -261,9 +265,11 @@ class EavProductOverrideSourceTest extends TestCase
             new EavOptionLabelResolver()
         );
 
-        $result = $source->getOverrides('product', 1, ['code' => 'name']);
+        for ($i = 0; $i < 2; $i++) {
+            $result = $source->getOverrides('product', 1, ['code' => 'name']);
 
-        self::assertTrue($result->isEmpty());
+            self::assertTrue($result->isEmpty());
+        }
     }
 
     // ------------------------------------------------------------------
