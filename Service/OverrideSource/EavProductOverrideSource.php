@@ -133,7 +133,7 @@ class EavProductOverrideSource implements OverrideSourceInterface
         }
 
         if (count($stores) > $maxStores) {
-            $this->logger->warning(
+            $this->logger->debug(
                 sprintf(
                     'AvS_ScopeHint: skipping product EAV override detection — store count (%d) exceeds '
                     . 'dev/debug/scopehint_max_stores (%d).',
