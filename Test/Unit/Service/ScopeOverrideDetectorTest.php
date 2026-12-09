@@ -9,10 +9,12 @@ use AvS\ScopeHint\Service\OptionLabelResolver;
 use AvS\ScopeHint\Service\ScopeOverrideDetector;
 use AvS\ScopeHint\Service\ValueFormatter\Pool;
 use AvS\ScopeHint\Service\ValueFormatter\ValueFormatterInterface;
+use Magento\Config\Model\Config\Reader\Source\Deployed\SettingChecker;
 use Magento\Config\Model\Config\Structure\Element\Field;
 use Magento\Config\Model\ResourceModel\Config\Data\Collection;
 use Magento\Config\Model\ResourceModel\Config\Data\CollectionFactory;
 use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\App\DeploymentConfig;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\Escaper;
 use Magento\Framework\DataObject;
@@ -49,6 +51,12 @@ class ScopeOverrideDetectorTest extends TestCase
     /** @var CollectionFactory&MockObject */
     private $collectionFactory;
 
+    /** @var array<string, mixed> The `system` section of config.php/env.php */
+    private $deployedSystemConfig = [];
+
+    /** @var array<string, string> Environment variable values by "scope/code/path" */
+    private $envValues = [];
+
     protected function setUp(): void
     {
         $this->scopeConfig = $this->createMock(ScopeConfigInterface::class);
@@ -81,6 +89,17 @@ class ScopeOverrideDetectorTest extends TestCase
         $this->collectionFactory = $this->createMock(CollectionFactory::class);
         $this->collectionFactory->method('create')->willReturn($collection);
 
+        $deploymentConfig = $this->createMock(DeploymentConfig::class);
+        $deploymentConfig->method('get')->with('system')->willReturnCallback(function () {
+            return $this->deployedSystemConfig;
+        });
+        $settingChecker = $this->createMock(SettingChecker::class);
+        $settingChecker->method('getPlaceholderValue')->willReturnCallback(
+            function (string $path, string $scope, ?string $code) {
+                return $this->envValues[$scope . '/' . $code . '/' . $path] ?? null;
+            }
+        );
+
         $this->detector = new ScopeOverrideDetector(
             $this->scopeConfig,
             $this->websiteRepository,
@@ -88,7 +107,9 @@ class ScopeOverrideDetectorTest extends TestCase
             $this->request,
             $this->escaper,
             $pool,
-            $this->collectionFactory
+            $this->collectionFactory,
+            $deploymentConfig,
+            $settingChecker
         );
     }
 
@@ -285,6 +306,104 @@ class ScopeOverrideDetectorTest extends TestCase
     /**
      * @param mixed $value
      */
+    public function testLockedWebsiteValueWinsOverStaleDatabaseRow(): void
+    {
+        // config:set --lock-env leaves the previous row in core_config_data.
+        $this->stubExplicitValue('general/locale/code', 'websites', 2, 'fr_FR');
+        $this->deployedSystemConfig = [
+            'websites' => ['main_website' => ['general' => ['locale' => ['code' => 'de_DE']]]],
+        ];
+        $this->stubRequestParams(null, null);
+        $website = $this->createWebsite(2, 'main_website', 'Main Website');
+        $this->websiteRepository->method('getList')->willReturn([$website]);
+        $this->storeRepository->method('getList')->willReturn([]);
+        $this->scopeConfig->method('getValue')->willReturnMap([
+            ['general/locale/code', null, null, 'en_US'],
+        ]);
+
+        $overrides = $this->detector->getOverrides('general/locale/code')->getOverrides();
+
+        self::assertCount(1, $overrides);
+        self::assertSame('main_website', $overrides[0]->getScopeCode());
+        self::assertSame('de_DE', $overrides[0]->getDisplayValue());
+    }
+
+    public function testDetectsStoreValueLockedWithoutDatabaseRow(): void
+    {
+        $this->deployedSystemConfig = [
+            'stores' => ['de' => ['general' => ['locale' => ['code' => 'de_DE']]]],
+        ];
+        $this->stubRequestParams(null, null);
+        $website = $this->createWebsite(1, 'base', 'Main Website');
+        $store = $this->createStore(3, 'de', 'German', 1);
+        $this->websiteRepository->method('getList')->willReturn([]);
+        $this->websiteRepository->method('getById')->with(1)->willReturn($website);
+        $this->storeRepository->method('getList')->willReturn([$store]);
+        $this->scopeConfig->method('getValue')->willReturnMap([
+            ['general/locale/code', null, null, 'en_US'],
+            ['general/locale/code', 'website', 1, 'en_US'],
+        ]);
+
+        $overrides = $this->detector->getOverrides('general/locale/code')->getOverrides();
+
+        self::assertCount(1, $overrides);
+        self::assertSame(ScopeOverrideInterface::SCOPE_TYPE_STORES, $overrides[0]->getScopeType());
+        self::assertSame('de', $overrides[0]->getScopeCode());
+        self::assertSame('de_DE', $overrides[0]->getDisplayValue());
+    }
+
+    public function testLockedValueEqualToParentHidesStaleDatabaseOverride(): void
+    {
+        $this->stubExplicitValue('general/locale/code', 'stores', 3, 'fr_FR');
+        $this->deployedSystemConfig = [
+            'stores' => ['de' => ['general' => ['locale' => ['code' => 'en_US']]]],
+        ];
+        $this->stubRequestParams(null, null);
+        $store = $this->createStore(3, 'de', 'German', 1);
+        $this->websiteRepository->method('getList')->willReturn([]);
+        $this->storeRepository->method('getList')->willReturn([$store]);
+        $this->scopeConfig->method('getValue')->willReturnMap([
+            ['general/locale/code', null, null, 'en_US'],
+            ['general/locale/code', 'website', 1, 'en_US'],
+        ]);
+
+        self::assertTrue($this->detector->getOverrides('general/locale/code')->isEmpty());
+    }
+
+    public function testEnvironmentVariableWinsOverDeploymentConfig(): void
+    {
+        $this->deployedSystemConfig = [
+            'websites' => ['main_website' => ['general' => ['locale' => ['code' => 'de_DE']]]],
+        ];
+        $this->envValues['websites/main_website/general/locale/code'] = 'nl_NL';
+        $this->stubRequestParams(null, null);
+        $website = $this->createWebsite(2, 'main_website', 'Main Website');
+        $this->websiteRepository->method('getList')->willReturn([$website]);
+        $this->storeRepository->method('getList')->willReturn([]);
+        $this->scopeConfig->method('getValue')->willReturnMap([
+            ['general/locale/code', null, null, 'en_US'],
+        ]);
+
+        $overrides = $this->detector->getOverrides('general/locale/code')->getOverrides();
+
+        self::assertCount(1, $overrides);
+        self::assertSame('nl_NL', $overrides[0]->getDisplayValue());
+    }
+
+    public function testIgnoresDeployedGroupNodeForPartialPath(): void
+    {
+        $this->deployedSystemConfig = [
+            'websites' => ['main_website' => ['general' => ['locale' => ['code' => 'de_DE']]]],
+        ];
+        $this->stubRequestParams(null, null);
+        $website = $this->createWebsite(2, 'main_website', 'Main Website');
+        $this->websiteRepository->method('getList')->willReturn([$website]);
+        $this->storeRepository->method('getList')->willReturn([]);
+        $this->scopeConfig->method('getValue')->willReturn(null);
+
+        self::assertTrue($this->detector->getOverrides('general/locale')->isEmpty());
+    }
+
     private function stubExplicitValue(string $path, string $scope, int $scopeId, $value): void
     {
         $this->configRecords[] = new DataObject([
