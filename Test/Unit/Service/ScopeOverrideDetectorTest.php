@@ -370,6 +370,51 @@ class ScopeOverrideDetectorTest extends TestCase
         self::assertTrue($this->detector->getOverrides('general/locale/code')->isEmpty());
     }
 
+    public function testLockedNullValueWinsOverStaleDatabaseRow(): void
+    {
+        // app:config:dump writes a NULL database value to config.php as null.
+        $this->stubExplicitValue('general/locale/code', 'stores', 3, 'fr_FR');
+        $this->deployedSystemConfig = [
+            'stores' => ['de' => ['general' => ['locale' => ['code' => null]]]],
+        ];
+        $this->stubRequestParams(null, null);
+        $website = $this->createWebsite(1, 'base', 'Main Website');
+        $store = $this->createStore(3, 'de', 'German', 1);
+        $this->websiteRepository->method('getList')->willReturn([]);
+        $this->websiteRepository->method('getById')->with(1)->willReturn($website);
+        $this->storeRepository->method('getList')->willReturn([$store]);
+        $this->scopeConfig->method('getValue')->willReturnMap([
+            ['general/locale/code', ScopeConfigInterface::SCOPE_TYPE_DEFAULT, null, 'en_US'],
+            ['general/locale/code', 'website', 1, 'en_US'],
+        ]);
+
+        $overrides = $this->detector->getOverrides('general/locale/code')->getOverrides();
+
+        self::assertCount(1, $overrides);
+        self::assertSame('de', $overrides[0]->getScopeCode());
+        self::assertNull($overrides[0]->getRawValue());
+    }
+
+    public function testDetectsNullValueLockedWithoutDatabaseRow(): void
+    {
+        $this->deployedSystemConfig = [
+            'websites' => ['main_website' => ['general' => ['locale' => ['code' => null]]]],
+        ];
+        $this->stubRequestParams(null, null);
+        $website = $this->createWebsite(2, 'main_website', 'Main Website');
+        $this->websiteRepository->method('getList')->willReturn([$website]);
+        $this->storeRepository->method('getList')->willReturn([]);
+        $this->scopeConfig->method('getValue')->willReturnMap([
+            ['general/locale/code', ScopeConfigInterface::SCOPE_TYPE_DEFAULT, null, 'en_US'],
+        ]);
+
+        $overrides = $this->detector->getOverrides('general/locale/code')->getOverrides();
+
+        self::assertCount(1, $overrides);
+        self::assertSame('main_website', $overrides[0]->getScopeCode());
+        self::assertNull($overrides[0]->getRawValue());
+    }
+
     public function testEnvironmentVariableWinsOverDeploymentConfig(): void
     {
         $this->deployedSystemConfig = [

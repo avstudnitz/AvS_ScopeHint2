@@ -187,9 +187,7 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
      */
     private function findScopeValue(string $path, string $scopeType, string $code, int $scopeId, &$value): bool
     {
-        $lockedValue = $this->getLockedValue($path, $scopeType, $code);
-        if ($lockedValue !== null) {
-            $value = $lockedValue;
+        if ($this->findLockedValue($path, $scopeType, $code, $value)) {
             return true;
         }
 
@@ -245,25 +243,33 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
      * @param string $path Configuration path
      * @param string $scopeType ScopeOverrideInterface::SCOPE_TYPE_WEBSITES or SCOPE_TYPE_STORES
      * @param string $code Website or store code
-     * @return mixed|null Null when the path is not locked at this scope
+     * @param mixed $value Receives the locked value, which may be null
+     * @return bool False when the path is not locked at this scope
      */
-    private function getLockedValue(string $path, string $scopeType, string $code)
+    private function findLockedValue(string $path, string $scopeType, string $code, &$value): bool
     {
         $envValue = $this->settingChecker->getPlaceholderValue($path, $scopeType, $code);
         if ($envValue !== null) {
-            return $envValue;
+            $value = $envValue;
+            return true;
         }
 
         $node = $this->getDeployedSystemConfig()[$scopeType][$code] ?? null;
         foreach (explode('/', $path) as $segment) {
             if (!is_array($node) || !array_key_exists($segment, $node)) {
-                return null;
+                return false;
             }
             $node = $node[$segment];
         }
 
-        // An array is a group or section node, not a field value.
-        return is_array($node) ? null : $node;
+        // An array is a group or section node, not a field value. A null leaf is
+        // a real lock: app:config:dump writes NULL database values as null.
+        if (is_array($node)) {
+            return false;
+        }
+
+        $value = $node;
+        return true;
     }
 
     /**
