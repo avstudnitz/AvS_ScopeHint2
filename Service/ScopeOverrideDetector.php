@@ -10,9 +10,12 @@ use AvS\ScopeHint\Model\Data\OverrideResult;
 use AvS\ScopeHint\Model\Data\ScopeOverride;
 use AvS\ScopeHint\Service\ValueFormatter\ParentAwareValueFormatterInterface;
 use AvS\ScopeHint\Service\ValueFormatter\Pool;
+use Magento\Config\Model\Config\Reader\Source\Deployed\SettingChecker;
 use Magento\Config\Model\Config\Structure\Element\Field as Subject;
 use Magento\Config\Model\ResourceModel\Config\Data\CollectionFactory;
 use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\App\DeploymentConfig;
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\Escaper;
 use Magento\Store\Api\Data\StoreInterface;
@@ -43,8 +46,17 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
     /** @var CollectionFactory */
     private $configCollectionFactory;
 
+    /** @var DeploymentConfig */
+    private $deploymentConfig;
+
+    /** @var SettingChecker */
+    private $settingChecker;
+
     /** @var array<string, array<string, array<int, mixed>>>|null */
     private $explicitValuesByPath;
+
+    /** @var array<string, mixed>|null The `system` section of app/etc/config.php and env.php */
+    private $deployedSystemConfig;
 
     public function __construct(
         ScopeConfigInterface $scopeConfig,
@@ -53,7 +65,9 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
         RequestInterface $request,
         Escaper $escaper,
         Pool $formatterPool,
-        CollectionFactory $configCollectionFactory
+        CollectionFactory $configCollectionFactory,
+        ?DeploymentConfig $deploymentConfig = null,
+        ?SettingChecker $settingChecker = null
     ) {
         $this->scopeConfig = $scopeConfig;
         $this->websiteRepository = $websiteRepository;
@@ -62,6 +76,10 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
         $this->escaper = $escaper;
         $this->formatterPool = $formatterPool;
         $this->configCollectionFactory = $configCollectionFactory;
+        $this->deploymentConfig = $deploymentConfig
+            ?? ObjectManager::getInstance()->get(DeploymentConfig::class);
+        $this->settingChecker = $settingChecker
+            ?? ObjectManager::getInstance()->get(SettingChecker::class);
     }
 
     public function getOverrides(string $path, ?Subject $field = null): OverrideResultInterface
@@ -86,17 +104,21 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
         $currentValue = $currentWebsiteId === null
             ? $this->scopeConfig->getValue($path)
             : $this->scopeConfig->getValue($path, ScopeInterface::SCOPE_WEBSITE, $currentWebsiteId);
-        $explicitValues = $this->getExplicitValues($path);
-
         $overrides = [];
 
         if ($currentWebsiteId === null) {
             foreach ($this->websiteRepository->getList() as $website) {
                 $websiteId = (int) $website->getId();
-                if (!array_key_exists($websiteId, $explicitValues[ScopeOverrideInterface::SCOPE_TYPE_WEBSITES])) {
+                $scopeValue = null;
+                if (!$this->findScopeValue(
+                    $path,
+                    ScopeOverrideInterface::SCOPE_TYPE_WEBSITES,
+                    (string) $website->getCode(),
+                    $websiteId,
+                    $scopeValue
+                )) {
                     continue;
                 }
-                $scopeValue = $explicitValues[ScopeOverrideInterface::SCOPE_TYPE_WEBSITES][$websiteId];
                 if ($this->valuesDiffer($currentValue, $scopeValue)) {
                     $overrides[] = new ScopeOverride(
                         ScopeOverrideInterface::SCOPE_TYPE_WEBSITES,
@@ -118,11 +140,17 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
             if ($currentWebsiteId !== null && $websiteId !== $currentWebsiteId) {
                 continue;
             }
-            if (!array_key_exists($storeId, $explicitValues[ScopeOverrideInterface::SCOPE_TYPE_STORES])) {
+            $scopeValue = null;
+            if (!$this->findScopeValue(
+                $path,
+                ScopeOverrideInterface::SCOPE_TYPE_STORES,
+                (string) $store->getCode(),
+                $storeId,
+                $scopeValue
+            )) {
                 continue;
             }
 
-            $scopeValue = $explicitValues[ScopeOverrideInterface::SCOPE_TYPE_STORES][$storeId];
             $parentValue = $currentWebsiteId !== null
                 ? $currentValue
                 : $this->scopeConfig->getValue($path, ScopeInterface::SCOPE_WEBSITE, $websiteId);
@@ -141,6 +169,35 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
         }
 
         return new OverrideResult($overrides);
+    }
+
+    /**
+     * Find a value explicitly set at the given website or store scope.
+     *
+     * A value locked in app/etc/config.php or env.php (config:set --lock-config /
+     * --lock-env) or set by a CONFIG__* environment variable wins over
+     * core_config_data, which may still hold a stale row for the same scope.
+     *
+     * @param string $path Configuration path
+     * @param string $scopeType ScopeOverrideInterface::SCOPE_TYPE_WEBSITES or SCOPE_TYPE_STORES
+     * @param string $code Website or store code
+     * @param int $scopeId Website or store ID
+     * @param mixed $value Receives the scope value when one is found
+     * @return bool
+     */
+    private function findScopeValue(string $path, string $scopeType, string $code, int $scopeId, &$value): bool
+    {
+        if ($this->findLockedValue($path, $scopeType, $code, $value)) {
+            return true;
+        }
+
+        $explicitValues = $this->getExplicitValues($path)[$scopeType];
+        if (array_key_exists($scopeId, $explicitValues)) {
+            $value = $explicitValues[$scopeId];
+            return true;
+        }
+
+        return false;
     }
 
     /**
@@ -175,6 +232,59 @@ class ScopeOverrideDetector implements ScopeOverrideDetectorInterface
             ScopeOverrideInterface::SCOPE_TYPE_WEBSITES => [],
             ScopeOverrideInterface::SCOPE_TYPE_STORES => [],
         ];
+    }
+
+    /**
+     * Read a value locked for the scope outside core_config_data.
+     *
+     * Same precedence as Magento's config sources: environment variable first,
+     * then app/etc/env.php merged over app/etc/config.php.
+     *
+     * @param string $path Configuration path
+     * @param string $scopeType ScopeOverrideInterface::SCOPE_TYPE_WEBSITES or SCOPE_TYPE_STORES
+     * @param string $code Website or store code
+     * @param mixed $value Receives the locked value, which may be null
+     * @return bool False when the path is not locked at this scope
+     */
+    private function findLockedValue(string $path, string $scopeType, string $code, &$value): bool
+    {
+        $envValue = $this->settingChecker->getPlaceholderValue($path, $scopeType, $code);
+        if ($envValue !== null) {
+            $value = $envValue;
+            return true;
+        }
+
+        $node = $this->getDeployedSystemConfig()[$scopeType][$code] ?? null;
+        foreach (explode('/', $path) as $segment) {
+            if (!is_array($node) || !array_key_exists($segment, $node)) {
+                return false;
+            }
+            $node = $node[$segment];
+        }
+
+        // An array is a group or section node, not a field value. A null leaf is
+        // a real lock: app:config:dump writes NULL database values as null.
+        if (is_array($node)) {
+            return false;
+        }
+
+        $value = $node;
+        return true;
+    }
+
+    /**
+     * Read the `system` section of app/etc/config.php and env.php once per request.
+     *
+     * @return array<string, mixed>
+     */
+    private function getDeployedSystemConfig(): array
+    {
+        if ($this->deployedSystemConfig === null) {
+            $systemConfig = $this->deploymentConfig->get('system');
+            $this->deployedSystemConfig = is_array($systemConfig) ? $systemConfig : [];
+        }
+
+        return $this->deployedSystemConfig;
     }
 
     /**
