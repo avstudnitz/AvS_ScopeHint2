@@ -4,10 +4,12 @@
     <columns name="product_columns">
         <!-- These are declared statically by Magento, so they never pass through
              Catalog ColumnFactory with the dynamically-added EAV columns. The cell
-             template keeps $col.getLabel(), so select columns still show labels. -->
+             template keeps $col.getLabel(), so select columns still show labels.
+             Name has its own template: core escapes it on the server and renders
+             it as HTML. -->
         <column name="name">
             <settings>
-                <bodyTmpl>AvS_ScopeHint/ui/grid/cells/scopehint</bodyTmpl>
+                <bodyTmpl>AvS_ScopeHint/ui/grid/cells/scopehint-preserved</bodyTmpl>
             </settings>
         </column>
         <column name="visibility">
