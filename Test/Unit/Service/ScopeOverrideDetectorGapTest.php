@@ -8,10 +8,12 @@ use AvS\ScopeHint\Service\ScopeOverrideDetector;
 use AvS\ScopeHint\Service\ValueFormatter\ParentAwareValueFormatterInterface;
 use AvS\ScopeHint\Service\ValueFormatter\Pool;
 use AvS\ScopeHint\Service\ValueFormatter\ValueFormatterInterface;
+use Magento\Config\Model\Config\Reader\Source\Deployed\SettingChecker;
 use Magento\Config\Model\Config\Structure\Element\Field;
 use Magento\Config\Model\ResourceModel\Config\Data\Collection;
 use Magento\Config\Model\ResourceModel\Config\Data\CollectionFactory;
 use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\App\DeploymentConfig;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\DataObject;
 use Magento\Framework\Escaper;
@@ -186,7 +188,9 @@ class ScopeOverrideDetectorGapTest extends TestCase
             $this->request,
             $escaper,
             $this->pool,
-            $collectionFactory
+            $collectionFactory,
+            $this->createMock(DeploymentConfig::class),
+            $this->createMock(SettingChecker::class)
         );
     }
 
